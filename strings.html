@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>أوتار في الهواء</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      padding: 12px;
+      gap: 10px;
+    }
+    .controls {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    button {
+      background: #238636;
+      color: #fff;
+      border: 0;
+      border-radius: 10px;
+      padding: 10px 18px;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .status {
+      font-size: 13px;
+      color: #9da7b3;
+      background: #161b22;
+      padding: 8px 12px;
+      border-radius: 10px;
+    }
+    .stage {
+      position: relative;
+      width: 100%;
+      max-width: 540px;
+      aspect-ratio: 3 / 4;
+      background: #000;
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    .hud {
+      position: absolute;
+      left: 10px;
+      bottom: 10px;
+      background: rgba(0, 0, 0, 0.65);
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      line-height: 1.5;
+      direction: ltr;
+      text-align: left;
+    }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/tone@14.8.49/build/Tone.js"></script>
+</head>
+<body>
+  <div class="controls">
+    <button id="startBtn">ابدأ الكاميرا والصوت</button>
+    <div class="status" id="status">جاهز</div>
+  </div>
+
+  <div class="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="canvas"></canvas>
+    <div class="hud" id="hud">hands: 0 | pinch: false | freq: --</div>
+  </div>
+
+  <script type="module">
+    import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+    const startBtn = document.getElementById("startBtn");
+    const statusEl = document.getElementById("status");
+    const hudEl = document.getElementById("hud");
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+
+    const CONNECTIONS = [
+      [0,1],[1,2],[2,3],[3,4],
+      [0,5],[5,6],[6,7],[7,8],
+      [5,9],[9,10],[10,11],[11,12],
+      [9,13],[13,14],[14,15],[15,16],
+      [13,17],[17,18],[18,19],[19,20],[0,17]
+    ];
+
+    let handLandmarker = null;
+    let synth = null;
+    let running = false;
+    let wasPinching = false;
+    let smoothSpan = 0.35;
+
+    function dist(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    function drawHand(lm) {
+      ctx.strokeStyle = "#ff4d4d";
+      ctx.lineWidth = 2;
+      for (const [a, b] of CONNECTIONS) {
+        ctx.beginPath();
+        ctx.moveTo(lm[a].x * canvas.width, lm[a].y * canvas.height);
+        ctx.lineTo(lm[b].x * canvas.width, lm[b].y * canvas.height);
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#4ade80";
+      for (const p of lm) {
+        ctx.beginPath();
+        ctx.arc(p.x * canvas.width, p.y * canvas.height, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    async function initAudio() {
+      await Tone.start();
+      Tone.context.latencyHint = "interactive";
+      synth = new Tone.PluckSynth({
+        attackNoise: 1.5,
+        dampening: 3200,
+        resonance: 0.94
+      }).toDestination();
+    }
+
+    async function initCamera() {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      canvas.width = video.videoWidth || 640;
+      canvas.height = video.videoHeight || 480;
+    }
+
+    async function initVision() {
+      statusEl.textContent = "جاري تحميل نموذج اليد...";
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 2
+      });
+    }
+
+    function loop() {
+      if (!running) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const res = handLandmarker.detectForVideo(video, performance.now());
+      const hands = res.landmarks || [];
+      let isPinching = false;
+      let freqText = "--";
+
+      for (const lm of hands) {
+        drawHand(lm);
+        const pinchDist = dist(lm[4], lm[8]);
+        const palmScale = Math.max(dist(lm[0], lm[9]), 0.05);
+        if (pinchDist / palmScale < 0.32) {
+          isPinching = true;
+        }
+      }
+
+      if (hands.length >= 2) {
+        const p1 = hands[0][9];
+        const p2 = hands[1][9];
+        const rawSpan = dist(p1, p2);
+        smoothSpan = smoothSpan * 0.8 + rawSpan * 0.2;
+
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(p1.x * canvas.width, p1.y * canvas.height);
+        ctx.lineTo(p2.x * canvas.width, p2.y * canvas.height);
+        ctx.stroke();
+
+        const midi = Math.round(52 + Math.min(Math.max((smoothSpan - 0.12) / 0.55, 0), 1) * 24);
+        const freq = Tone.Frequency(midi, "midi").toFrequency();
+        freqText = `${Tone.Frequency(midi, "midi").toNote()} (${Math.round(freq)}Hz)`;
+
+        if (isPinching && !wasPinching && synth) {
+          synth.triggerAttack(freq);
+        }
+      } else if (isPinching && !wasPinching && synth) {
+        synth.triggerAttack("A4");
+        freqText = "A4 (440Hz)";
+      }
+
+      wasPinching = isPinching;
+      hudEl.textContent = `hands: ${hands.length} | pinch: ${isPinching} | freq: ${freqText}`;
+      requestAnimationFrame(loop);
+    }
+
+    startBtn.addEventListener("click", async () => {
+      if (running) return;
+      try {
+        startBtn.disabled = true;
+        await initAudio();
+        await initCamera();
+        if (!handLandmarker) await initVision();
+        running = true;
+        statusEl.textContent = "شغّال — اقرص صوابعك في الهوا";
+        loop();
+      } catch (err) {
+        startBtn.disabled = false;
+        statusEl.textContent = "حصل خطأ: " + err.message;
+      }
+    });
+  </script>
+</body>
+</html>
